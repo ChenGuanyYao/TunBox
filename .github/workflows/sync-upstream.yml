@@ -1,0 +1,134 @@
+name: Sync upstream
+
+on:
+  workflow_dispatch:
+    inputs:
+      include_prereleases:
+        description: 包含预发布版（只同步最新一个版本）
+        type: boolean
+        default: false
+  schedule:
+    - cron: '17 */6 * * *'
+
+permissions:
+  contents: write
+
+concurrency: sync-upstream
+
+jobs:
+  sync:
+    if: github.event.repository.fork && github.ref_name == github.event.repository.default_branch && github.ref_type == 'branch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BRANCH: ${{ github.event.repository.default_branch }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          submodules: false
+
+      - name: 识别直接上游，合并默认分支，冲突时停止
+        shell: bash
+        run: |
+          set -euo pipefail
+          meta=$(gh api "repos/$GITHUB_REPOSITORY")
+          upstream=$(jq -er '.parent.full_name' <<< "$meta")
+          branch=$(jq -er '.parent.default_branch' <<< "$meta")
+          echo "UPSTREAM=$upstream" >> "$GITHUB_ENV"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git remote add upstream "https://github.com/$upstream.git"
+          git fetch --no-tags upstream "refs/heads/$branch"
+          git merge --no-edit FETCH_HEAD
+          git push origin "HEAD:refs/heads/$BRANCH"
+
+      - name: 镜像最新 Release、说明和附件，不重新编译
+        env:
+          INCLUDE_PRE: ${{ inputs.include_prereleases || vars.INCLUDE_PRERELEASES == 'true' }}
+        shell: python
+        run: |
+          import hashlib, json, os, subprocess, tempfile
+          from pathlib import Path
+          from urllib.error import HTTPError
+          from urllib.parse import quote
+          from urllib.request import Request, urlopen
+
+          repo = os.environ['GITHUB_REPOSITORY']
+          upstream = os.environ['UPSTREAM']
+          include_pre = os.environ['INCLUDE_PRE'] == 'true'
+
+          def api(path, optional=False):
+              req = Request('https://api.github.com/repos/' + path,
+                            headers={'Authorization': 'Bearer ' + os.environ['GH_TOKEN']})
+              try:
+                  with urlopen(req, timeout=60) as response:
+                      return json.load(response)
+              except HTTPError as exc:
+                  if optional and exc.code == 404:
+                      return None
+                  raise
+
+          def run(*args):
+              subprocess.run(args, check=True)
+
+          if include_pre:
+              releases = api(upstream + '/releases?per_page=100')
+              release = max((r for r in releases if not r['draft']),
+                            key=lambda r: r['published_at'], default=None)
+          else:
+              release = api(upstream + '/releases/latest', optional=True)
+          if not release:
+              print('上游暂无符合条件的版本，代码已同步')
+              raise SystemExit(0)
+
+          tag = release['tag_name']
+          ref = 'refs/tags/' + tag
+          run('git', 'check-ref-format', ref)
+          encoded = quote(tag, safe='')
+          if api(repo + '/releases/tags/' + encoded, optional=True):
+              print('已有同名发布，跳过', tag)
+              raise SystemExit(0)
+
+          # 保留上游标签指向的源码。已有同名标签指向其他提交时拒绝覆盖。
+          run('git', 'fetch', '--no-tags', 'upstream', ref)
+          sha = subprocess.check_output(['git', 'rev-parse', 'FETCH_HEAD^{commit}'], text=True).strip()
+          existing = subprocess.run(['git', 'rev-parse', '-q', '--verify', ref + '^{commit}'],
+                                    capture_output=True, text=True)
+          if existing.returncode == 0 and existing.stdout.strip() != sha:
+              raise RuntimeError('同名标签指向不同提交，已停止')
+
+          with tempfile.TemporaryDirectory() as tmp:
+              root = Path(tmp)
+              notes = root / 'notes.md'
+              notes.write_text('来源 ' + release['html_url'] + '\n\n' + (release['body'] or ''), encoding='utf-8')
+              assets = release['assets']
+              files = []
+              if assets:
+                  dest = root / 'assets'
+                  dest.mkdir()
+                  for asset in assets:
+                      name = asset['name']
+                      if Path(name).name != name or name in ('', '.', '..') or '#' in name or asset['state'] != 'uploaded':
+                          raise RuntimeError('附件名称或上传状态异常')
+                  run('gh', 'release', 'download', '-R', upstream, '-D', str(dest), '--', tag)
+                  for asset in assets:
+                      path = dest / asset['name']
+                      if path.stat().st_size != asset['size']:
+                          raise RuntimeError('附件大小不匹配')
+                      if asset.get('digest'):
+                          with path.open('rb') as f:
+                              digest = hashlib.file_digest(f, 'sha256').hexdigest()
+                          if asset['digest'] != 'sha256:' + digest:
+                              raise RuntimeError('附件 SHA-256 不匹配')
+                      files.append(str(path))
+
+              if existing.returncode != 0:
+                  run('git', 'push', 'origin', 'FETCH_HEAD:' + ref)
+              cmd = ['gh', 'release', 'create', '-R', repo, '--verify-tag',
+                     '--title', release['name'] or tag, '--notes-file', str(notes)]
+              if release['prerelease']:
+                  cmd.append('--prerelease')
+              run(*cmd, '--', tag, *files)
